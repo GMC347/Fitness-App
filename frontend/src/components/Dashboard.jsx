@@ -16,16 +16,17 @@
  */
 
 import { useState, useEffect } from "react";
+import { generateMealPlan as generateMealPlanApi, generateLiftingPlan as generateLiftingPlanApi, deleteCachedPlan, parseFoodInput, logWeight, getWeightHistory, estimateCalories, addPostWorkoutSnack } from "../api.js";
 
 const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
 const TABS = [
   { id: "targets", label: "Today's Targets" },
   { id: "meal", label: "Meal Plan" },
-  { id: "lifting", label: "Lifting Plan" },
+  { id: "lifting", label: "Workout Plan" },
 ];
 
-export default function Dashboard({ profile, targets, onEditProfile }) {
+export default function Dashboard({ profile, targets, onEditProfile, onViewSummary }) {
   const [activeDay, setActiveDay] = useState(0);
   const [activeTab, setActiveTab] = useState("targets");
 
@@ -35,15 +36,106 @@ export default function Dashboard({ profile, targets, onEditProfile }) {
   const [liftStatus, setLiftStatus] = useState("idle"); // "idle" | "loading" | "ready"
   const [liftPlan, setLiftPlan] = useState(null);
 
+  // Per-set logging — keyed by exercise name, one { weight, reps } entry per set.
+  const [setLogs, setSetLogs] = useState({});
+
+  const updateSetLog = (exerciseName, setIndex, field, value) => {
+    setSetLogs((prev) => {
+      const sets = prev[exerciseName] ? [...prev[exerciseName]] : [];
+      sets[setIndex] = { ...sets[setIndex], [field]: value };
+      return { ...prev, [exerciseName]: sets };
+    });
+  };
+
+  // Bodyweight logging — minimal inline UI below the day selector.
+  const [weightInput, setWeightInput] = useState("");
+  const [todayWeight, setTodayWeight] = useState(null);
+
+  const today = new Date().toISOString().slice(0, 10);
+
+  useEffect(() => {
+    if (!profile?.id) return;
+    getWeightHistory(profile.id)
+      .then((entries) => {
+        const todayEntry = entries.find((e) => e.date === today);
+        if (todayEntry) setTodayWeight(todayEntry.weight_lbs);
+      })
+      .catch((err) => console.error("Failed to load weight history:", err));
+  }, [profile?.id]);
+
+  const handleLogWeight = async () => {
+    const value = parseFloat(weightInput);
+    if (!value) return;
+    try {
+      await logWeight(profile.id, value);
+      setTodayWeight(value);
+      setWeightInput("");
+    } catch (err) {
+      console.error("Failed to log weight:", err);
+    }
+  };
+
   // Checked food items feed the calorie tracker on Tab 1.
   const [checkedFoods, setCheckedFoods] = useState(new Set());
 
+  // Logged non-lifting activities from the Workout Plan tab's activity logger.
+  const [loggedActivities, setLoggedActivities] = useState([]);
+
+  // Free-text logged foods (parsed via Claude) also feed the calorie tracker.
+  const [foodInput, setFoodInput] = useState("");
+  const [loggedFoods, setLoggedFoods] = useState([]);
+
   const mealDay = SAMPLE_WEEK_PLAN[activeDay];
   const liftDay = LIFTING_WEEK[DAYS[activeDay]];
-  const tag = MEAL_TAG_STYLES[mealDay.tag];
-  const lift = LIFT_TYPE_STYLES[liftDay.type];
 
-  const consumed = mealDay.meals
+  // Once the AI lifting plan is generated, it replaces the static sample
+  // week as the source of truth for the active day's training content.
+  const activeLiftDay = liftPlan ? liftPlan[DAYS[activeDay]] : liftDay;
+
+  // Once the AI meal plan is generated, it replaces the static sample plan
+  // as the source of truth for displayed meals, checked-food totals, and
+  // the "Planned" macro cells.
+  const generatedMeals = mealPlan
+    ? mealPlan.map((meal, mi) => ({
+        ...meal,
+        items: meal.items.map((item, ii) => ({ ...item, id: `ai-${mi}-${ii}` })),
+      }))
+    : null;
+
+  const activeMeals = generatedMeals ?? mealDay.meals;
+
+  const plannedTotals = generatedMeals
+    ? activeMeals
+        .flatMap((m) => m.items)
+        .reduce(
+          (acc, item) => ({
+            kcal: acc.kcal + item.kcal,
+            protein: acc.protein + item.protein,
+            carbs: acc.carbs + item.carbs,
+            fat: acc.fat + item.fat,
+          }),
+          { kcal: 0, protein: 0, carbs: 0, fat: 0 }
+        )
+    : mealDay.daily;
+
+  // (Re)initialize per-set logs whenever the lifting plan/day changes,
+  // creating one { weight, reps } entry per prescribed set for each exercise.
+  useEffect(() => {
+    const exercises = activeLiftDay.supersets
+      ? activeLiftDay.supersets.flatMap((s) => s.exercises)
+      : activeLiftDay.exercises ?? [];
+    setSetLogs((prev) => {
+      const next = { ...prev };
+      exercises.forEach((exercise) => {
+        if (!next[exercise.name] || next[exercise.name].length !== exercise.sets) {
+          next[exercise.name] = Array.from({ length: exercise.sets }, () => ({ weight: "", reps: "" }));
+        }
+      });
+      return next;
+    });
+  }, [activeLiftDay]);
+
+  const checkedTotals = activeMeals
     .flatMap((m) => m.items)
     .filter((item) => checkedFoods.has(item.id))
     .reduce(
@@ -56,7 +148,27 @@ export default function Dashboard({ profile, targets, onEditProfile }) {
       { kcal: 0, protein: 0, carbs: 0, fat: 0 }
     );
 
-  const remaining = (targets.kcal ?? 0) - consumed.kcal;
+  const loggedTotals = loggedFoods.reduce(
+    (acc, item) => ({
+      kcal: acc.kcal + item.kcal,
+      protein: acc.protein + item.protein,
+      carbs: acc.carbs + item.carbs,
+      fat: acc.fat + item.fat,
+    }),
+    { kcal: 0, protein: 0, carbs: 0, fat: 0 }
+  );
+
+  const consumed = {
+    kcal: checkedTotals.kcal + loggedTotals.kcal,
+    protein: checkedTotals.protein + loggedTotals.protein,
+    carbs: checkedTotals.carbs + loggedTotals.carbs,
+    fat: checkedTotals.fat + loggedTotals.fat,
+  };
+
+  const activityKcal = loggedActivities.reduce((sum, activity) => sum + (Number(activity.kcal) || 0), 0);
+  const adjustedKcal = (targets.kcal ?? 0) + activityKcal;
+
+  const remaining = adjustedKcal - consumed.kcal;
 
   const toggleFood = (id) => {
     setCheckedFoods((prev) => {
@@ -67,22 +179,69 @@ export default function Dashboard({ profile, targets, onEditProfile }) {
     });
   };
 
-  const generateMealPlan = () => {
-    setMealPlan(null);
-    setMealStatus("loading");
-    setTimeout(() => {
-      setMealPlan(true);
-      setMealStatus("ready");
-    }, 1500);
+  const logFood = async () => {
+    const description = foodInput.trim();
+    if (!description) return;
+    try {
+      const parsed = await parseFoodInput(description);
+      setLoggedFoods((prev) => [...prev, { ...parsed, id: Date.now() }]);
+      setFoodInput("");
+    } catch (err) {
+      console.error("Failed to parse food input:", err);
+    }
   };
 
-  const generateLiftPlan = () => {
+  const removeLoggedFood = (id) => {
+    setLoggedFoods((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const generateMealPlan = async () => {
+    setMealPlan(null);
+    setMealStatus("loading");
+    try {
+      const plan = await generateMealPlanApi({ ...targets, user_id: profile.id, goal: profile.goal });
+      setMealPlan(plan);
+      setMealStatus("ready");
+    } catch (err) {
+      console.error("Failed to generate meal plan:", err);
+      setMealStatus("idle");
+    }
+  };
+
+  const regenerateMealPlan = async () => {
+    try {
+      await deleteCachedPlan(profile.id, "meal");
+    } catch (err) {
+      console.error("Failed to clear cached meal plan:", err);
+    }
+    await generateMealPlan();
+  };
+
+  const generateLiftPlan = async () => {
     setLiftPlan(null);
     setLiftStatus("loading");
-    setTimeout(() => {
-      setLiftPlan(true);
+    try {
+      const plan = await generateLiftingPlanApi({
+        user_id: profile.id,
+        goal: profile.goal,
+        available_days: profile.trainingDaysPerWeek ?? 4,
+        experience: profile.experienceLevel ?? "intermediate",
+      });
+      setLiftPlan(plan);
       setLiftStatus("ready");
-    }, 1500);
+    } catch (err) {
+      console.error("Failed to generate lifting plan:", err);
+      setLiftStatus("idle");
+    }
+  };
+
+  const regenerateLiftPlan = async () => {
+    try {
+      await deleteCachedPlan(profile.id, "lifting");
+    } catch (err) {
+      console.error("Failed to clear cached lifting plan:", err);
+    }
+    await generateLiftPlan();
   };
 
   return (
@@ -90,9 +249,14 @@ export default function Dashboard({ profile, targets, onEditProfile }) {
       <div style={styles.card}>
         <div style={styles.headerRow}>
           <h2 style={styles.title}>Dashboard</h2>
-          <button style={styles.editBtn} onClick={onEditProfile}>
-            Edit profile
-          </button>
+          <div style={styles.headerBtnGroup}>
+            <button style={styles.editBtn} onClick={onViewSummary}>
+              This week
+            </button>
+            <button style={styles.editBtn} onClick={onEditProfile}>
+              Edit profile
+            </button>
+          </div>
         </div>
 
         <div style={styles.daySelector}>
@@ -107,16 +271,25 @@ export default function Dashboard({ profile, targets, onEditProfile }) {
           ))}
         </div>
 
+        <div style={styles.weightLogRow}>
+          <input
+            type="number"
+            value={weightInput}
+            onChange={(e) => setWeightInput(e.target.value)}
+            placeholder="Weight (lbs)"
+            style={styles.weightLogInput}
+          />
+          <button style={styles.weightLogBtn} onClick={handleLogWeight}>
+            Log weight
+          </button>
+          {todayWeight != null && (
+            <span style={styles.weightLogToday}>Today: {todayWeight} lbs</span>
+          )}
+        </div>
+
         <div style={styles.mealDayHeaderRow}>
           <span style={styles.mealDayName}>{DAYS[activeDay]}</span>
-          <span style={{ ...styles.mealDayTagBadge, background: tag.bg, color: tag.color }}>
-            {mealDay.tag}
-          </span>
-          <span style={{ ...styles.mealDayTagBadge, background: lift.bg, color: lift.color }}>
-            {liftDay.label}
-          </span>
         </div>
-        <p style={styles.mealDaySub}>{mealDay.tagSub} · {liftDay.sub}</p>
 
         <div style={styles.tabBar}>
           {TABS.map(({ id, label }) => (
@@ -136,27 +309,43 @@ export default function Dashboard({ profile, targets, onEditProfile }) {
         <div style={styles.content}>
           {activeTab === "targets" && (
             <TodaysTargets
-              targets={{ ...targets, is_training_day: liftDay.type !== "rest" }}
+              targets={{ ...targets, is_training_day: activeLiftDay.type !== "rest" }}
               consumed={consumed}
-              mealDay={mealDay}
+              plannedTotals={plannedTotals}
+              foodInput={foodInput}
+              onFoodInputChange={setFoodInput}
+              onLogFood={logFood}
+              loggedFoods={loggedFoods}
+              onRemoveLoggedFood={removeLoggedFood}
+              adjustedKcal={adjustedKcal}
+              activityKcal={activityKcal}
+              loggedActivities={loggedActivities}
             />
           )}
           {activeTab === "meal" && (
             <MealPlanTab
               day={mealDay}
+              meals={activeMeals}
               status={mealStatus}
               plan={mealPlan}
               onGenerate={generateMealPlan}
+              onRegenerate={regenerateMealPlan}
               checkedFoods={checkedFoods}
               onToggleFood={toggleFood}
             />
           )}
           {activeTab === "lifting" && (
             <LiftingPlanTab
-              day={liftDay}
+              day={activeLiftDay}
               status={liftStatus}
               plan={liftPlan}
               onGenerate={generateLiftPlan}
+              onRegenerate={regenerateLiftPlan}
+              setLogs={setLogs}
+              updateSetLog={updateSetLog}
+              profile={profile}
+              setLoggedActivities={setLoggedActivities}
+              setMealPlan={setMealPlan}
             />
           )}
         </div>
@@ -164,22 +353,6 @@ export default function Dashboard({ profile, targets, onEditProfile }) {
     </div>
   );
 }
-
-const MEAL_TAG_STYLES = {
-  Wrestling: { bg: "#FEF3C7", color: "#92400E" },
-  Double: { bg: "#FDE68A", color: "#92400E" },
-  Rest: { bg: "#E0E7FF", color: "#3730A3" },
-  Weights: { bg: "#DBEAFE", color: "#1D4ED8" },
-};
-
-const LIFT_TYPE_STYLES = {
-  rest: { bg: "#E0E7FF", color: "#3730A3", label: "Rest" },
-  push: { bg: "#DBEAFE", color: "#1D4ED8", label: "Push" },
-  pull: { bg: "#DCFCE7", color: "#15803D", label: "Pull" },
-  legs: { bg: "#FEE2E2", color: "#B91C1C", label: "Legs" },
-  upper: { bg: "#EDE9FE", color: "#6D28D9", label: "Upper" },
-  lower: { bg: "#FFEDD5", color: "#C2410C", label: "Lower" },
-};
 
 const daySelectorBtnStyle = (active) => ({
   flex: 1,
@@ -195,10 +368,48 @@ const daySelectorBtnStyle = (active) => ({
   transition: "all 120ms ease",
 });
 
+const segStyle = (active) => ({
+  flex: 1,
+  padding: "10px 14px",
+  border: active ? "1.5px solid #2563EB" : "1px solid #DDDEE3",
+  borderRadius: 8,
+  background: active ? "#EFF6FF" : "#FFFFFF",
+  color: active ? "#1D4ED8" : "#374151",
+  fontWeight: active ? 600 : 400,
+  fontSize: 14,
+  cursor: "pointer",
+  fontFamily: "inherit",
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  transition: "all 0.15s ease",
+});
+
+const ACTIVITY_TYPES = [
+  { value: "practice", label: "Practice" },
+  { value: "cardio", label: "Cardio / running" },
+  { value: "other", label: "Other" },
+];
+
+const CALORIE_METHODS = [
+  { value: "manual", label: "I'll enter calories" },
+  { value: "estimate", label: "Estimate for me" },
+];
+
+const DEFAULT_ACTIVITY_FORM = {
+  type: "practice",
+  durationMin: "",
+  calorieMethod: "manual",
+  manualKcal: "",
+  notes: "",
+  estimatedKcal: "",
+  basis: "",
+};
+
 const SAMPLE_WEEK_PLAN = [
   {
     day: "Monday",
-    tag: "Wrestling",
+    tag: "Practice",
     tagSub: "Practice only",
     daily: { kcal: 2850, protein: 192, carbs: 313, fat: 82 },
     meals: [
@@ -236,7 +447,7 @@ const SAMPLE_WEEK_PLAN = [
   {
     day: "Tuesday",
     tag: "Double",
-    tagSub: "Wrestling + weights",
+    tagSub: "Practice + weights",
     daily: { kcal: 3100, protein: 216, carbs: 328, fat: 104 },
     meals: [
       {
@@ -273,7 +484,7 @@ const SAMPLE_WEEK_PLAN = [
   {
     day: "Wednesday",
     tag: "Double",
-    tagSub: "Wrestling + weights",
+    tagSub: "Practice + weights",
     daily: { kcal: 3100, protein: 210, carbs: 334, fat: 108 },
     meals: [
       {
@@ -311,7 +522,7 @@ const SAMPLE_WEEK_PLAN = [
   {
     day: "Thursday",
     tag: "Double",
-    tagSub: "Wrestling + weights",
+    tagSub: "Practice + weights",
     daily: { kcal: 3060, protein: 212, carbs: 306, fat: 112 },
     meals: [
       {
@@ -696,7 +907,19 @@ const LIFTING_WEEK = {
   },
 };
 
-function TodaysTargets({ targets, consumed, mealDay }) {
+function TodaysTargets({
+  targets,
+  consumed,
+  plannedTotals,
+  foodInput,
+  onFoodInputChange,
+  onLogFood,
+  loggedFoods,
+  onRemoveLoggedFood,
+  adjustedKcal,
+  activityKcal,
+  loggedActivities,
+}) {
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
@@ -708,15 +931,15 @@ function TodaysTargets({ targets, consumed, mealDay }) {
   const strokeWidth = 12;
   const r = (ringSize - strokeWidth) / 2;
   const circumference = 2 * Math.PI * r;
-  const pct = targets.kcal ? Math.min(1, consumed.kcal / targets.kcal) : 0;
+  const pct = adjustedKcal ? Math.min(1, consumed.kcal / adjustedKcal) : 0;
   const offset = circumference * (1 - (mounted ? pct : 0));
-  const remaining = (targets.kcal ?? 0) - consumed.kcal;
+  const remaining = (adjustedKcal ?? 0) - consumed.kcal;
 
   return (
     <div>
       <div style={styles.summaryCard}>
         <div style={styles.kcalBlock}>
-          <span style={styles.kcalValue}>{targets.kcal?.toLocaleString()}</span>
+          <span style={styles.kcalValue}>{adjustedKcal?.toLocaleString()}</span>
           <span style={styles.kcalUnit}>kcal today</span>
         </div>
         {targets.is_training_day && (
@@ -725,6 +948,17 @@ function TodaysTargets({ targets, consumed, mealDay }) {
           </p>
         )}
         <div style={styles.reasonBox}>{targets.adjustment_reason}</div>
+        {loggedActivities.length > 0 && (
+          <div style={styles.activityBonusBox}>
+            <span style={styles.activityBonusLabel}>Activity bonus</span>
+            {loggedActivities.map((activity, i) => (
+              <p key={i} style={styles.activityBonusRow}>
+                {activity.type.charAt(0).toUpperCase() + activity.type.slice(1)} · {activity.durationMin} min · +{activity.kcal} kcal
+              </p>
+            ))}
+            <p style={styles.activityBonusTotal}>Total activity bonus: +{activityKcal} kcal</p>
+          </div>
+        )}
       </div>
 
       <div style={styles.macroRow}>
@@ -760,7 +994,7 @@ function TodaysTargets({ targets, consumed, mealDay }) {
           </svg>
           <div style={styles.ringCenter}>
             <span style={styles.ringConsumed}>{consumed.kcal.toLocaleString()}</span>
-            <span style={styles.ringTarget}>/ {targets.kcal?.toLocaleString()} kcal</span>
+            <span style={styles.ringTarget}>/ {adjustedKcal?.toLocaleString()} kcal</span>
             <span style={{ ...styles.ringRemaining, color: remaining > 0 ? "#059669" : "#DC2626" }}>
               {remaining.toLocaleString()} remaining
             </span>
@@ -774,11 +1008,40 @@ function TodaysTargets({ targets, consumed, mealDay }) {
         </div>
       </div>
 
+      <div style={styles.foodLogRow}>
+        <input
+          type="text"
+          value={foodInput}
+          onChange={(e) => onFoodInputChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") onLogFood();
+          }}
+          placeholder="e.g. two eggs and toast"
+          style={styles.foodLogInput}
+        />
+        <button style={styles.foodLogBtn} onClick={onLogFood}>
+          Log
+        </button>
+      </div>
+
+      {loggedFoods.length > 0 && (
+        <div style={styles.foodTagList}>
+          {loggedFoods.map((item) => (
+            <div key={item.id} style={styles.foodTag}>
+              <span>{item.name} · {item.kcal} kcal</span>
+              <button style={styles.foodTagRemove} onClick={() => onRemoveLoggedFood(item.id)}>
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div style={styles.dailyMacroGrid}>
-        <DailyMacroCell label="Planned kcal" value={mealDay.daily.kcal} />
-        <DailyMacroCell label="Planned protein" value={`${mealDay.daily.protein}g`} />
-        <DailyMacroCell label="Planned carbs" value={`${mealDay.daily.carbs}g`} />
-        <DailyMacroCell label="Planned fat" value={`${mealDay.daily.fat}g`} />
+        <DailyMacroCell label="Planned kcal" value={plannedTotals.kcal} />
+        <DailyMacroCell label="Planned protein" value={`${plannedTotals.protein}g`} />
+        <DailyMacroCell label="Planned carbs" value={`${plannedTotals.carbs}g`} />
+        <DailyMacroCell label="Planned fat" value={`${plannedTotals.fat}g`} />
       </div>
     </div>
   );
@@ -837,7 +1100,7 @@ function mealTotals(meal) {
   );
 }
 
-function MealPlanTab({ day, status, plan, onGenerate, checkedFoods, onToggleFood }) {
+function MealPlanTab({ day, meals, status, plan, onGenerate, onRegenerate, checkedFoods, onToggleFood }) {
   if (status === "loading") {
     return (
       <div style={styles.mealPlaceholder}>
@@ -860,12 +1123,12 @@ function MealPlanTab({ day, status, plan, onGenerate, checkedFoods, onToggleFood
   return (
     <div>
       <div style={styles.regenerateRow}>
-        <button style={styles.regenerateBtn} onClick={onGenerate}>
+        <button style={styles.regenerateBtn} onClick={onRegenerate}>
           Regenerate
         </button>
       </div>
       <div style={styles.mealAccordionList}>
-        {day.meals.map((meal) => (
+        {meals.map((meal) => (
           <MealAccordionCard
             key={meal.meal}
             meal={meal}
@@ -933,70 +1196,298 @@ function FoodCheckbox({ checked, onChange }) {
   );
 }
 
-function LiftingPlanTab({ day, status, plan, onGenerate }) {
-  const [weights, setWeights] = useState({});
+function LiftingPlanTab({ day, status, plan, onGenerate, onRegenerate, setLogs, updateSetLog, profile, setLoggedActivities, setMealPlan }) {
+  const [showActivityLogger, setShowActivityLogger] = useState(false);
+  const [activityForm, setActivityForm] = useState(DEFAULT_ACTIVITY_FORM);
 
-  const setWeight = (key, value) => {
-    setWeights((prev) => ({ ...prev, [key]: value }));
+  const closeActivityLogger = () => {
+    setActivityForm(DEFAULT_ACTIVITY_FORM);
+    setShowActivityLogger(false);
   };
 
+  const saveActivity = async () => {
+    let kcal = activityForm.manualKcal;
+    let basis = activityForm.basis;
+
+    if (activityForm.calorieMethod === "estimate") {
+      try {
+        const result = await estimateCalories(
+          activityForm.type,
+          activityForm.durationMin,
+          profile?.weightKg
+        );
+        kcal = result.kcal_burned;
+        basis = result.basis;
+        setActivityForm((prev) => ({ ...prev, estimatedKcal: result.kcal_burned, basis: result.basis }));
+      } catch (err) {
+        console.error("Failed to estimate calories:", err);
+      }
+    }
+
+    setLoggedActivities((prev) => [
+      ...prev,
+      {
+        type: activityForm.type,
+        durationMin: activityForm.durationMin,
+        kcal,
+        notes: activityForm.notes,
+        basis,
+      },
+    ]);
+
+    const burnedKcal = Number(kcal) || 0;
+    if (burnedKcal > 0) {
+      try {
+        const updatedPlan = await addPostWorkoutSnack(profile.id, burnedKcal, profile.goal);
+        setMealPlan(updatedPlan);
+      } catch (err) {
+        console.error("Failed to add post-workout snack:", err);
+      }
+    }
+
+    closeActivityLogger();
+  };
+
+  let planContent;
+
   if (status === "loading") {
-    return (
+    planContent = (
       <div style={styles.mealPlaceholder}>
         <p>Generating your lifting plan...</p>
       </div>
     );
-  }
-
-  if (!plan) {
-    return (
+  } else if (!plan) {
+    planContent = (
       <div style={styles.mealPlaceholder}>
-        <p>No lifting plan generated yet for {day.label}.</p>
-        <button style={styles.generateBtn} onClick={onGenerate}>
-          Generate lifting plan
-        </button>
+        <p>No lifting plan generated yet for today.</p>
       </div>
     );
-  }
-
-  if (day.type === "rest") {
-    return (
+  } else if (day.type === "rest") {
+    planContent = (
+      <div style={styles.restCard}>
+        <span style={styles.restSub}>No lifting scheduled — recover and refuel.</span>
+      </div>
+    );
+  } else if (day.supersets) {
+    planContent = (
       <div>
-        <div style={styles.regenerateRow}>
-          <button style={styles.regenerateBtn} onClick={onGenerate}>
-            Regenerate
-          </button>
-        </div>
-        <div style={styles.restCard}>
-          <span style={styles.restTitle}>Rest Day</span>
-          <span style={styles.restSub}>No lifting scheduled — recover and refuel.</span>
-        </div>
+        {day.supersets.map((superset, i) => (
+          <SupersetCard
+            key={superset.id}
+            superset={superset}
+            index={i}
+            setLogs={setLogs}
+            updateSetLog={updateSetLog}
+          />
+        ))}
+        {day.finisher && <FinisherCard finisher={day.finisher} />}
+      </div>
+    );
+  } else {
+    planContent = (
+      <div>
+        <ExerciseListCard
+          exercises={day.exercises ?? []}
+          setLogs={setLogs}
+          updateSetLog={updateSetLog}
+        />
       </div>
     );
   }
 
   return (
     <div>
-      <div style={styles.regenerateRow}>
-        <button style={styles.regenerateBtn} onClick={onGenerate}>
-          Regenerate
+      <div style={styles.workoutTopRow}>
+        {!plan ? (
+          <button style={styles.generateBtn} onClick={onGenerate}>
+            Generate lifting plan
+          </button>
+        ) : (
+          <button style={styles.regenerateBtn} onClick={onRegenerate}>
+            Regenerate
+          </button>
+        )}
+        <button
+          style={styles.logActivityBtn}
+          onClick={() => {
+            setShowActivityLogger(true);
+            console.log("activity logger opened");
+          }}
+        >
+          + Log activity
         </button>
       </div>
-      {day.supersets.map((superset, i) => (
-        <SupersetCard
-          key={superset.id}
-          superset={superset}
-          index={i}
-          weights={weights}
-          setWeight={setWeight}
+      {showActivityLogger && (
+        <ActivityLoggerCard
+          activityForm={activityForm}
+          setActivityForm={setActivityForm}
+          onCancel={closeActivityLogger}
+          onSave={saveActivity}
         />
-      ))}
-      {day.finisher && <FinisherCard finisher={day.finisher} />}
+      )}
+      <div style={styles.otherActivityDivider} />
+      {planContent}
     </div>
   );
 }
 
-function SupersetCard({ superset, index, weights, setWeight }) {
+function ActivityLoggerCard({ activityForm, setActivityForm, onCancel, onSave }) {
+  const update = (field, value) => {
+    setActivityForm((prev) => ({ ...prev, [field]: value }));
+  };
+
+  return (
+    <div style={styles.activityCard}>
+      <div style={styles.activityField}>
+        <span style={styles.activityLabel}>Activity type</span>
+        <div style={styles.segRow}>
+          {ACTIVITY_TYPES.map(({ value, label }) => (
+            <button
+              key={value}
+              style={segStyle(activityForm.type === value)}
+              onClick={() => update("type", value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div style={styles.activityField}>
+        <span style={styles.activityLabel}>Duration</span>
+        <div style={styles.activityInputRow}>
+          <input
+            type="number"
+            min="0"
+            placeholder="e.g. 60"
+            value={activityForm.durationMin}
+            onChange={(e) => update("durationMin", e.target.value)}
+            style={styles.activityInput}
+          />
+          <span style={styles.weightUnit}>min</span>
+        </div>
+      </div>
+
+      <div style={styles.activityField}>
+        <span style={styles.activityLabel}>Calories</span>
+        <div style={styles.segRow}>
+          {CALORIE_METHODS.map(({ value, label }) => (
+            <button
+              key={value}
+              style={segStyle(activityForm.calorieMethod === value)}
+              onClick={() => update("calorieMethod", value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {activityForm.calorieMethod === "manual" ? (
+          <div style={styles.activityInputRow}>
+            <input
+              type="number"
+              min="0"
+              placeholder="0"
+              value={activityForm.manualKcal}
+              onChange={(e) => update("manualKcal", e.target.value)}
+              style={styles.activityInput}
+            />
+            <span style={styles.weightUnit}>kcal</span>
+          </div>
+        ) : (
+          <div>
+            <div style={styles.activityInputRow}>
+              <input
+                type="text"
+                disabled
+                placeholder="Estimated after saving"
+                value={activityForm.estimatedKcal ? `${activityForm.estimatedKcal} kcal` : ""}
+                style={styles.activityInputDisabled}
+              />
+            </div>
+            {activityForm.basis ? (
+              <p style={styles.activityNote}>{activityForm.basis}</p>
+            ) : (
+              <p style={styles.activityNote}>AI will estimate based on activity type and duration.</p>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div style={styles.activityField}>
+        <span style={styles.activityLabel}>Notes</span>
+        <input
+          type="text"
+          placeholder="e.g. morning run, 5k"
+          value={activityForm.notes}
+          onChange={(e) => update("notes", e.target.value)}
+          style={styles.activityNotesInput}
+        />
+      </div>
+
+      <div style={styles.activityActions}>
+        <button style={styles.activityCancelBtn} onClick={onCancel}>
+          Cancel
+        </button>
+        <button style={styles.generateBtn} onClick={onSave}>
+          Save activity
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ExerciseListCard({ exercises, setLogs, updateSetLog }) {
+  return (
+    <div style={styles.supersetBlock}>
+      {exercises.map((exercise) => {
+        const sets = setLogs[exercise.name] ?? [];
+        const loggedCount = sets.filter((s) => s.weight && s.reps).length;
+        const hasAnyInput = sets.some((s) => s.weight || s.reps);
+        return (
+          <div key={exercise.name} style={styles.exerciseCard}>
+            <div style={styles.exerciseRow}>
+              <div style={styles.exerciseInfo}>
+                <span style={styles.exerciseName}>{exercise.name}</span>
+                <span style={styles.exerciseSets}>{exercise.sets} sets × {exercise.reps}</span>
+              </div>
+            </div>
+            <div style={styles.setLogList}>
+              {sets.map((set, idx) => (
+                <div key={idx} style={styles.setLogRow}>
+                  <span style={styles.setLogLabel}>Set {idx + 1}</span>
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="0"
+                    value={set.weight}
+                    onChange={(e) => updateSetLog(exercise.name, idx, "weight", e.target.value)}
+                    style={{ ...styles.weightInput, width: 64 }}
+                  />
+                  <span style={styles.weightUnit}>lbs</span>
+                  <span style={styles.setLogTimes}>×</span>
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="0"
+                    value={set.reps}
+                    onChange={(e) => updateSetLog(exercise.name, idx, "reps", e.target.value)}
+                    style={{ ...styles.weightInput, width: 48 }}
+                  />
+                  <span style={styles.weightUnit}>reps</span>
+                </div>
+              ))}
+            </div>
+            {hasAnyInput && (
+              <p style={styles.setLogSummary}>{loggedCount} / {sets.length} sets logged</p>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function SupersetCard({ superset, index, setLogs, updateSetLog }) {
   return (
     <div style={styles.supersetBlock}>
       <div style={styles.supersetHeaderRow}>
@@ -1006,6 +1497,9 @@ function SupersetCard({ superset, index, weights, setWeight }) {
       </div>
       {superset.exercises.map((exercise) => {
         const key = `${superset.id}-${exercise.slot}`;
+        const sets = setLogs[exercise.name] ?? [];
+        const loggedCount = sets.filter((s) => s.weight && s.reps).length;
+        const hasAnyInput = sets.some((s) => s.weight || s.reps);
         return (
           <div key={key} style={styles.exerciseCard}>
             <div style={styles.exerciseRow}>
@@ -1014,18 +1508,36 @@ function SupersetCard({ superset, index, weights, setWeight }) {
                 <span style={styles.exerciseName}>{exercise.name}</span>
                 <span style={styles.exerciseSets}>{exercise.sets} sets × {exercise.reps}</span>
               </div>
-              <div style={styles.weightInputWrap}>
-                <input
-                  type="number"
-                  min="0"
-                  placeholder="0"
-                  value={weights[key] ?? ""}
-                  onChange={(e) => setWeight(key, e.target.value)}
-                  style={styles.weightInput}
-                />
-                <span style={styles.weightUnit}>lbs</span>
-              </div>
             </div>
+            <div style={styles.setLogList}>
+              {sets.map((set, idx) => (
+                <div key={idx} style={styles.setLogRow}>
+                  <span style={styles.setLogLabel}>Set {idx + 1}</span>
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="0"
+                    value={set.weight}
+                    onChange={(e) => updateSetLog(exercise.name, idx, "weight", e.target.value)}
+                    style={{ ...styles.weightInput, width: 64 }}
+                  />
+                  <span style={styles.weightUnit}>lbs</span>
+                  <span style={styles.setLogTimes}>×</span>
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="0"
+                    value={set.reps}
+                    onChange={(e) => updateSetLog(exercise.name, idx, "reps", e.target.value)}
+                    style={{ ...styles.weightInput, width: 48 }}
+                  />
+                  <span style={styles.weightUnit}>reps</span>
+                </div>
+              ))}
+            </div>
+            {hasAnyInput && (
+              <p style={styles.setLogSummary}>{loggedCount} / {sets.length} sets logged</p>
+            )}
           </div>
         );
       })}
@@ -1103,6 +1615,10 @@ const styles = {
     alignItems: "center",
     justifyContent: "space-between",
   },
+  headerBtnGroup: {
+    display: "flex",
+    gap: 8,
+  },
   title: {
     fontSize: 22,
     fontWeight: 700,
@@ -1126,6 +1642,35 @@ const styles = {
     display: "flex",
     gap: 6,
   },
+  weightLogRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+  },
+  weightLogInput: {
+    width: 110,
+    padding: "6px 10px",
+    fontSize: 13,
+    border: "1px solid #D8DBE2",
+    borderRadius: 8,
+    fontFamily: "inherit",
+    outline: "none",
+  },
+  weightLogBtn: {
+    padding: "6px 12px",
+    fontSize: 13,
+    fontWeight: 600,
+    border: "none",
+    borderRadius: 8,
+    background: "#2563EB",
+    color: "#FFFFFF",
+    cursor: "pointer",
+    fontFamily: "inherit",
+  },
+  weightLogToday: {
+    fontSize: 13,
+    color: "#6B7280",
+  },
 
   mealDayHeaderRow: {
     display: "flex",
@@ -1137,18 +1682,6 @@ const styles = {
     fontSize: 16,
     fontWeight: 700,
     color: "#0F1117",
-  },
-  mealDayTagBadge: {
-    fontSize: 12,
-    fontWeight: 600,
-    padding: "3px 10px",
-    borderRadius: 999,
-  },
-  mealDaySub: {
-    fontSize: 13,
-    color: "#6B7280",
-    margin: 0,
-    marginTop: -6,
   },
 
   tabBar: {
@@ -1206,6 +1739,33 @@ const styles = {
     margin: 0,
     paddingTop: 8,
     borderTop: "1px solid #EDEEF2",
+  },
+  activityBonusBox: {
+    marginTop: 8,
+    paddingTop: 8,
+    borderTop: "1px solid #EDEEF2",
+    display: "flex",
+    flexDirection: "column",
+    gap: 4,
+  },
+  activityBonusLabel: {
+    fontSize: 12,
+    fontWeight: 600,
+    color: "#6B7280",
+    textTransform: "uppercase",
+    letterSpacing: "0.04em",
+  },
+  activityBonusRow: {
+    fontSize: 13,
+    color: "#4B5563",
+    margin: 0,
+  },
+  activityBonusTotal: {
+    fontSize: 13,
+    fontWeight: 700,
+    color: "#2563EB",
+    margin: 0,
+    marginTop: 4,
   },
 
   macroRow: {
@@ -1313,6 +1873,59 @@ const styles = {
     color: "#0F1117",
   },
 
+  foodLogRow: {
+    display: "flex",
+    gap: 8,
+    marginTop: 16,
+    marginBottom: 8,
+  },
+  foodLogInput: {
+    flex: 1,
+    padding: "10px 12px",
+    fontSize: 14,
+    border: "1px solid #D8DBE2",
+    borderRadius: 8,
+    fontFamily: "inherit",
+    outline: "none",
+  },
+  foodLogBtn: {
+    padding: "10px 18px",
+    fontSize: 14,
+    fontWeight: 600,
+    border: "none",
+    borderRadius: 8,
+    background: "#2563EB",
+    color: "#FFFFFF",
+    cursor: "pointer",
+    fontFamily: "inherit",
+  },
+  foodTagList: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: 8,
+    marginBottom: 16,
+  },
+  foodTag: {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    padding: "6px 10px",
+    fontSize: 13,
+    fontWeight: 500,
+    borderRadius: 999,
+    background: "#EFF4FF",
+    color: "#1E3A8A",
+  },
+  foodTagRemove: {
+    border: "none",
+    background: "transparent",
+    color: "#1E3A8A",
+    fontSize: 15,
+    lineHeight: 1,
+    cursor: "pointer",
+    padding: 0,
+    fontFamily: "inherit",
+  },
   dailyMacroGrid: {
     display: "grid",
     gridTemplateColumns: "repeat(4, 1fr)",
@@ -1487,11 +2100,6 @@ const styles = {
     borderRadius: 12,
     textAlign: "center",
   },
-  restTitle: {
-    fontSize: 16,
-    fontWeight: 700,
-    color: "#0F1117",
-  },
   restSub: {
     fontSize: 13,
     color: "#6B7280",
@@ -1564,11 +2172,6 @@ const styles = {
     fontSize: 12,
     color: "#9CA3AF",
   },
-  weightInputWrap: {
-    display: "flex",
-    alignItems: "center",
-    gap: 6,
-  },
   weightInput: {
     width: 56,
     padding: "6px 8px",
@@ -1584,6 +2187,146 @@ const styles = {
   weightUnit: {
     fontSize: 12,
     color: "#9CA3AF",
+  },
+  setLogList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 6,
+    marginTop: 10,
+  },
+  setLogRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+  },
+  setLogLabel: {
+    fontSize: 12,
+    color: "#9CA3AF",
+    minWidth: 38,
+  },
+  setLogTimes: {
+    fontSize: 12,
+    color: "#9CA3AF",
+  },
+  setLogSummary: {
+    fontSize: 12,
+    color: "#9CA3AF",
+    fontStyle: "italic",
+    margin: 0,
+    marginTop: 8,
+  },
+
+  otherActivityDivider: {
+    borderTop: "1px solid #EDEEF2",
+    marginTop: 16,
+    marginBottom: 16,
+  },
+  workoutTopRow: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 12,
+  },
+  logActivityBtn: {
+    padding: "10px 24px",
+    fontSize: 14,
+    fontWeight: 600,
+    border: "none",
+    borderRadius: 8,
+    background: "#2563EB",
+    color: "#FFFFFF",
+    cursor: "pointer",
+    fontFamily: "inherit",
+  },
+  activityCard: {
+    border: "1px solid #EDEEF2",
+    borderRadius: 12,
+    padding: 16,
+    marginTop: 12,
+    display: "flex",
+    flexDirection: "column",
+    gap: 14,
+    background: "#FFFFFF",
+  },
+  activityField: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 6,
+  },
+  activityLabel: {
+    fontSize: 12,
+    fontWeight: 600,
+    color: "#6B7280",
+    textTransform: "uppercase",
+    letterSpacing: "0.04em",
+  },
+  segRow: {
+    display: "flex",
+    gap: 8,
+  },
+  activityInputRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+  },
+  activityInput: {
+    width: 100,
+    padding: "8px 10px",
+    fontSize: 14,
+    border: "1px solid #DDDEE3",
+    borderRadius: 8,
+    background: "#FAFAFA",
+    color: "#0F1117",
+    outline: "none",
+    fontFamily: "inherit",
+  },
+  activityInputDisabled: {
+    flex: 1,
+    padding: "8px 10px",
+    fontSize: 14,
+    border: "1px solid #EDEEF2",
+    borderRadius: 8,
+    background: "#F3F4F6",
+    color: "#9CA3AF",
+    outline: "none",
+    fontFamily: "inherit",
+    cursor: "not-allowed",
+  },
+  activityNote: {
+    fontSize: 12,
+    color: "#9CA3AF",
+    fontStyle: "italic",
+    margin: 0,
+    marginTop: 6,
+  },
+  activityNotesInput: {
+    width: "100%",
+    padding: "8px 10px",
+    fontSize: 14,
+    border: "1px solid #DDDEE3",
+    borderRadius: 8,
+    background: "#FAFAFA",
+    color: "#0F1117",
+    outline: "none",
+    fontFamily: "inherit",
+    boxSizing: "border-box",
+  },
+  activityActions: {
+    display: "flex",
+    justifyContent: "flex-end",
+    gap: 8,
+    marginTop: 4,
+  },
+  activityCancelBtn: {
+    padding: "10px 20px",
+    fontSize: 14,
+    fontWeight: 500,
+    border: "1px solid #DDDEE3",
+    borderRadius: 8,
+    background: "transparent",
+    color: "#374151",
+    cursor: "pointer",
+    fontFamily: "inherit",
   },
 
   finisherLabel: {

@@ -14,15 +14,18 @@ import { useState, useEffect } from "react";
 import Onboarding from "./components/Onboarding.jsx";
 import Dashboard from "./components/Dashboard.jsx";
 import WorkoutLogger from "./components/WorkoutLogger.jsx";
-import { saveProfile } from "./api.js";
+import WeeklySummary from "./components/WeeklySummary.jsx";
+import { saveProfile, getDailyTargets } from "./api.js";
 
 const PROFILE_STORAGE_KEY = "fitnessApp.profile";
 
 export default function App() {
   const [profile, setProfile] = useState(null);
-  const [screen, setScreen] = useState("dashboard"); // "dashboard" | "logger"
+  const [screen, setScreen] = useState("dashboard"); // "dashboard" | "logger" | "summary"
   const [loaded, setLoaded] = useState(false);
   const [editingProfile, setEditingProfile] = useState(false);
+  const [targets, setTargets] = useState(null);
+  const [targetsLoading, setTargetsLoading] = useState(false);
 
   // Load any previously saved profile on first render
   useEffect(() => {
@@ -33,17 +36,41 @@ export default function App() {
     setLoaded(true);
   }, []);
 
+  // Fetch today's adjusted targets once we have a profile with a backend id
+  useEffect(() => {
+    if (!profile?.id) return;
+
+    let cancelled = false;
+    setTargetsLoading(true);
+    getDailyTargets(profile.id)
+      .then((result) => {
+        if (!cancelled) setTargets(result);
+      })
+      .catch((err) => {
+        console.warn("Could not fetch daily targets:", err.message);
+      })
+      .finally(() => {
+        if (!cancelled) setTargetsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [profile?.id]);
+
   const handleOnboardingComplete = async (newProfile) => {
-    localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(newProfile));
-    setProfile(newProfile);
-    setEditingProfile(false);
+    let savedProfile = newProfile;
     try {
-      await saveProfile(newProfile);
+      const saved = await saveProfile(newProfile);
+      savedProfile = { ...newProfile, id: saved.id };
     } catch (err) {
       // Backend may not be running yet during early development —
       // the profile is still usable locally via localStorage.
       console.warn("Could not sync profile to backend:", err.message);
     }
+    localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(savedProfile));
+    setProfile(savedProfile);
+    setEditingProfile(false);
   };
 
   if (!loaded) return null;
@@ -66,24 +93,52 @@ export default function App() {
     );
   }
 
-  // Mock targets for now — Phase 1 will replace this with a call to
-  // getDailyTargets() once the FastAPI backend is wired up.
-  const mockTargets = {
-    kcal: 3428,
-    protein_g: 168,
-    carbs_g: 468,
-    fat_g: 98,
-    baseline_kcal: 2878,
-    adjustment_kcal: 550,
-    adjustment_reason: "Training day — heavy lower body session (compound lifts) at high intensity. Targets increased by 550 kcal above your 2,878 kcal baseline. Extra calories weighted toward carbohydrates to support performance and glycogen replenishment.",
-    is_training_day: true,
-  };
+  if (screen === "summary") {
+    return (
+      <WeeklySummary
+        profile={profile}
+        onClose={() => setScreen("dashboard")}
+      />
+    );
+  }
+
+  if (!profile.id) {
+    return (
+      <div style={styles.loadingShell}>
+        <p style={styles.loadingText}>Couldn't reach the backend to load today's targets.</p>
+      </div>
+    );
+  }
+
+  if (targetsLoading || !targets) {
+    return (
+      <div style={styles.loadingShell}>
+        <p style={styles.loadingText}>Loading today's targets...</p>
+      </div>
+    );
+  }
 
   return (
     <Dashboard
       profile={profile}
-      targets={mockTargets}
+      targets={targets}
       onEditProfile={() => setEditingProfile(true)}
+      onViewSummary={() => setScreen("summary")}
     />
   );
 }
+
+const styles = {
+  loadingShell: {
+    minHeight: "100vh",
+    background: "#F7F8FA",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    fontFamily: "'Inter', -apple-system, sans-serif",
+  },
+  loadingText: {
+    fontSize: 14,
+    color: "#6B7280",
+  },
+};

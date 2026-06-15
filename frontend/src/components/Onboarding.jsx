@@ -36,6 +36,7 @@ function calcBMR({ sex, age, weightKg, heightCm }) {
 }
 
 const ACTIVITY_MULTIPLIERS = {
+  0: 1.2, // self-tracking mode — starts sedentary, adjusts weekly based on logged activity
   1: 1.2,
   2: 1.375,
   3: 1.55,
@@ -95,6 +96,8 @@ export default function Onboarding({ onComplete, initialValues, onCancel }) {
         goal: initialValues.goal,
         goalWeightLbs: String(Math.round(kgToLbs(initialValues.goalWeightKg))),
         activityLevel: initialValues.activityLevel,
+        trainingDaysPerWeek: initialValues.trainingDaysPerWeek ?? 4,
+        experienceLevel: initialValues.experienceLevel ?? "intermediate",
       };
     }
     return {
@@ -106,6 +109,8 @@ export default function Onboarding({ onComplete, initialValues, onCancel }) {
       goal: "gain",
       goalWeightLbs: "",
       activityLevel: 2,
+      trainingDaysPerWeek: 4,
+      experienceLevel: "intermediate",
     };
   });
 
@@ -132,7 +137,7 @@ export default function Onboarding({ onComplete, initialValues, onCancel }) {
     if (step === 0) return profile.sex && profile.age >= 13 && profile.age <= 100;
     if (step === 1) return profile.heightIn >= 48 && profile.weightLbs >= 80;
     if (step === 2) return profile.goal && profile.goalWeightLbs >= 80;
-    if (step === 3) return profile.activityLevel >= 1;
+    if (step === 3) return profile.activityLevel >= 0;
     return true;
   };
 
@@ -143,14 +148,16 @@ export default function Onboarding({ onComplete, initialValues, onCancel }) {
     } else {
       // Build the final profile object to hand off to the parent
       onComplete?.({
-        sex:           profile.sex,
-        age:           parseInt(profile.age),
-        weightKg:      Math.round(weightKg * 10) / 10,
-        heightCm:      Math.round(heightCm * 10) / 10,
-        goal:          profile.goal,
-        goalWeightKg:  Math.round(lbsToKg(parseFloat(profile.goalWeightLbs)) * 10) / 10,
-        activityLevel: profile.activityLevel,
-        baselineTdee:  tdee,
+        sex:                 profile.sex,
+        age:                 parseInt(profile.age),
+        weightKg:            Math.round(weightKg * 10) / 10,
+        heightCm:            Math.round(heightCm * 10) / 10,
+        goal:                profile.goal,
+        goalWeightKg:        Math.round(lbsToKg(parseFloat(profile.goalWeightLbs)) * 10) / 10,
+        activityLevel:       profile.activityLevel,
+        trainingDaysPerWeek: profile.trainingDaysPerWeek,
+        experienceLevel:     profile.experienceLevel,
+        baselineTdee:        tdee,
       });
     }
   };
@@ -313,6 +320,7 @@ export default function Onboarding({ onComplete, initialValues, onCancel }) {
             <Label>Daily activity level</Label>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {[
+                { level: 0, label: "Self-tracking",     desc: "Start at sedentary — activity level updates automatically as you log exercise" },
                 { level: 1, label: "Sedentary",         desc: "Desk job, minimal movement"          },
                 { level: 2, label: "Lightly active",    desc: "Some walking, casual daily activity" },
                 { level: 3, label: "Moderately active", desc: "On your feet often, physical classes"},
@@ -333,6 +341,34 @@ export default function Onboarding({ onComplete, initialValues, onCancel }) {
                       <div style={{ fontSize: 12, color: "#6B7280", marginTop: 1 }}>{desc}</div>
                     </div>
                   </div>
+                </button>
+              ))}
+            </div>
+
+            {profile.activityLevel === 0 && (
+              <div style={styles.selfTrackingInfo}>
+                Your baseline starts at sedentary (1.2×). Each week, your logged activity is
+                reviewed and your multiplier adjusts automatically. You don't need to estimate
+                your activity level manually.
+              </div>
+            )}
+
+            <Label>Training days per week</Label>
+            <div style={styles.segRow}>
+              {[2, 3, 4, 5, 6].map((days) => (
+                <button key={days} onClick={() => set("trainingDaysPerWeek", days)}
+                  style={segStyle(profile.trainingDaysPerWeek === days)}>
+                  {days}
+                </button>
+              ))}
+            </div>
+
+            <Label>Lifting experience</Label>
+            <div style={styles.segRow}>
+              {["beginner", "intermediate", "advanced"].map((level) => (
+                <button key={level} onClick={() => set("experienceLevel", level)}
+                  style={segStyle(profile.experienceLevel === level)}>
+                  {level.charAt(0).toUpperCase() + level.slice(1)}
                 </button>
               ))}
             </div>
@@ -549,6 +585,16 @@ const styles = {
   unit: {
     fontSize: 13,
     color: "#9499A5",
+  },
+  selfTrackingInfo: {
+    marginTop: 4,
+    padding: "12px 14px",
+    background: "#EFF6FF",
+    border: "1px solid #BFDBFE",
+    borderRadius: 10,
+    color: "#1D4ED8",
+    fontSize: 13,
+    lineHeight: 1.5,
   },
   previewBox: {
     marginTop: 8,

@@ -133,6 +133,7 @@ class DailyTargets:
 
 # Mifflin-St Jeor activity multipliers (sedentary → extra active)
 ACTIVITY_MULTIPLIERS = {
+    0: 1.2,   # self-tracking mode — starts sedentary, adjusts weekly based on logged activity
     1: 1.2,   # sedentary — desk job, no exercise outside training
     2: 1.375, # lightly active — 1–3 days light exercise per week
     3: 1.55,  # moderately active — 3–5 days moderate exercise
@@ -414,8 +415,8 @@ if __name__ == "__main__":
     # Example: Gavin's approximate profile
     gavin = UserProfile(
         age_years      = 19,
-        weight_kg      = 77,    # ~170 lbs
-        height_cm      = 145,   # ~5'7"
+        weight_kg      = 84,    # ~185 lbs
+        height_cm      = 180,   # ~5'11"
         sex            = BiologicalSex.MALE,
         goal           = Goal.GAIN,
         goal_weight_kg = 78.5,
